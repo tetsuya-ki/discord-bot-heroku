@@ -26,6 +26,7 @@ class OnMessageCog(commands.Cog, name="メッセージイベント用"):
     )
     TWIMG_URL = '(https://pbs.twimg.com/media/.+)'
     JST = timezone(timedelta(hours=9), 'JST')
+    MAX_EMBEDS_PER_MESSAGE = 10
 
     # OnMessageCogクラスのコンストラクタ。Botを受取り、インスタンス変数として保持。
     def __init__(self, bot):
@@ -187,6 +188,62 @@ class OnMessageCog(commands.Cog, name="メッセージイベント用"):
 
         return dl_targets, video_url
 
+    # 画像とEmbedを10件単位で分割して返信送信する(1通目は本文あり、2通目以降は直前返信へ画像付与)
+    async def _reply_chunked_media(
+        self,
+        reply_target: discord.Message,
+        first_body_text: str,
+        cont_body_text: str,
+        main_embed: discord.Embed,
+        target_url: str,
+        media_entries: list[tuple[str, str]],
+        chunk_size: int = MAX_EMBEDS_PER_MESSAGE,
+    ) -> discord.Message | None:
+        if not media_entries:
+            return await reply_target.reply(
+                first_body_text,
+                embeds=[main_embed],
+                mention_author=False,
+                silent=True,
+            )
+
+        last_reply: discord.Message | None = None
+        total_chunks = (len(media_entries) + chunk_size - 1) // chunk_size
+
+        for idx in range(total_chunks):
+            chunk = media_entries[idx * chunk_size:(idx + 1) * chunk_size]
+            chunk_files = [discord.File(full_path, filename=filename) for full_path, filename in chunk]
+
+            if idx == 0:
+                chunk_embeds = [main_embed]
+                for _, filename in chunk[1:]:
+                    embed_data = discord.Embed(url=target_url)
+                    embed_data.set_image(url=f'attachment://{filename}')
+                    chunk_embeds.append(embed_data)
+                last_reply = await reply_target.reply(
+                    first_body_text,
+                    files=chunk_files,
+                    embeds=chunk_embeds,
+                    mention_author=False,
+                    silent=True,
+                )
+            else:
+                chunk_embeds = []
+                for _, filename in chunk:
+                    embed_data = discord.Embed(url=target_url)
+                    embed_data.set_image(url=f'attachment://{filename}')
+                    chunk_embeds.append(embed_data)
+                parent = last_reply if last_reply is not None else reply_target
+                last_reply = await parent.reply(
+                    f'{cont_body_text} ({idx + 1}/{total_chunks})',
+                    files=chunk_files,
+                    embeds=chunk_embeds,
+                    mention_author=False,
+                    silent=True,
+                )
+
+        return last_reply
+
     # TwitterのURLを展開(FxTwitter版)
     async def twitter_url_expand(self, targetMessage: discord.Message, twitter_status_id: str):
         async with aiohttp.ClientSession() as session:
@@ -198,9 +255,7 @@ class OnMessageCog(commands.Cog, name="メッセージイベント用"):
                 return
 
             # 画像の保存
-            files = []
-            embeds = []
-            image_paths = []
+            media_entries: list[tuple[str, str]] = []
             thumbnail_url = None
 
             text = tweet.get('text') or ''
@@ -213,8 +268,7 @@ class OnMessageCog(commands.Cog, name="メッセージイベント用"):
                 path = await self.savefile.download_file_to_dir(dl_url, saved_path)
                 if path is not None:
                     full_path = saved_path + os.sep + path
-                    files.append(discord.File(full_path, filename=path))
-                    image_paths.append(path)
+                    media_entries.append((full_path, path))
 
             author = tweet.get('author') or {}
             screen_name = author.get('screen_name') or 'i'
@@ -246,9 +300,9 @@ class OnMessageCog(commands.Cog, name="メッセージイベント用"):
                 , url=twitter_profile_url
                 , icon_url=author.get('avatar_url')
                 )
-            if thumbnail_url is not None and len(image_paths) > 0:
+            if thumbnail_url is not None and len(media_entries) > 0:
                 embed.set_thumbnail(url=thumbnail_url)
-                embed.set_image(url=f'''attachment://{image_paths[0]}''')
+                embed.set_image(url=f'''attachment://{media_entries[0][1]}''')
             created_at = tweet.get('created_at')
             if created_at:
                 try:
@@ -261,31 +315,16 @@ class OnMessageCog(commands.Cog, name="メッセージイベント用"):
                 text='From Twitter'
                 , icon_url='https://i.imgur.com/NRad4mF.png')
 
-            for image_path in image_paths:
-                embed_data = discord.Embed(url=target_url)
-                embed_data.set_image(url=f'''attachment://{image_path}''')
-                embeds.append(embed_data)
-            if len(embeds) > 0:
-                embeds[0] = embed
-            else:
-                embeds.append(embed)
+            # 10件単位で分割送信(文章は最初の1通目のみ、2通目以降は直前返信へ画像付与)
+            twi = await self._reply_chunked_media(
+                reply_target=targetMessage,
+                first_body_text='Twitter Expanded',
+                cont_body_text='Twitter Expanded (続き)',
+                main_embed=embed,
+                target_url=target_url,
+                media_entries=media_entries,
+            )
 
-            # 画像あり
-            twi = None
-            body_text = 'Twitter Expanded'
-            if len(files) > 0:
-                twi = await targetMessage.reply(
-                    body_text,
-                    files=files,
-                    embeds=embeds,
-                    mention_author=False,
-                    silent=True)
-            else:
-                twi = await targetMessage.reply(
-                    body_text,
-                    embeds=embeds,
-                    mention_author=False,
-                    silent=True)
             # 動画あり(別途返信)
             if video_url:
                 await targetMessage.reply(
@@ -297,9 +336,7 @@ class OnMessageCog(commands.Cog, name="メッセージイベント用"):
             quote = tweet.get('quote')
             if twi and isinstance(quote, dict):
                 # 画像の保存
-                files = []
-                embeds = []
-                image_paths = []
+                q_media_entries: list[tuple[str, str]] = []
                 thumbnail_url = None
 
                 q_targets, _ = self._extract_media_items(quote)
@@ -308,8 +345,7 @@ class OnMessageCog(commands.Cog, name="メッセージイベント用"):
                     path = await self.savefile.download_file_to_dir(dl_url, saved_path)
                     if path is not None:
                         full_path = saved_path + os.sep + path
-                        files.append(discord.File(full_path, filename=path))
-                        image_paths.append(path)
+                        q_media_entries.append((full_path, path))
 
                 q_author = quote.get('author') or {}
                 q_screen_name = q_author.get('screen_name') or 'i'
@@ -332,9 +368,9 @@ class OnMessageCog(commands.Cog, name="メッセージイベント用"):
                     , url=twitter_profile_url
                     , icon_url=q_author.get('avatar_url')
                     )
-                if thumbnail_url is not None and len(image_paths) > 0:
+                if thumbnail_url is not None and len(q_media_entries) > 0:
                     embed.set_thumbnail(url=thumbnail_url)
-                    embed.set_image(url=f'''attachment://{image_paths[0]}''')
+                    embed.set_image(url=f'''attachment://{q_media_entries[0][1]}''')
                 q_created = quote.get('created_at')
                 if q_created:
                     try:
@@ -348,28 +384,14 @@ class OnMessageCog(commands.Cog, name="メッセージイベント用"):
                     text='From Twitter'
                     , icon_url='https://i.imgur.com/NRad4mF.png')
 
-                for image_path in image_paths:
-                    embed_data = discord.Embed(url=target_url)
-                    embed_data.set_image(url=f'''attachment://{image_path}''')
-                    embeds.append(embed_data)
-                if len(embeds) > 0:
-                    embeds[0] = embed
-                else:
-                    embeds.append(embed)
-
-                if len(files) > 0:
-                    await twi.reply(
-                        'Twitter Expanded2',
-                        files=files,
-                        embeds=embeds,
-                        mention_author=False,
-                        silent=True)
-                else:
-                    await twi.reply(
-                        'Twitter Expanded2',
-                        embeds=embeds,
-                        mention_author=False,
-                        silent=True)
+                await self._reply_chunked_media(
+                    reply_target=twi,
+                    first_body_text='Twitter Expanded2',
+                    cont_body_text='Twitter Expanded2 (続き)',
+                    main_embed=embed,
+                    target_url=target_url,
+                    media_entries=q_media_entries,
+                )
 
     # twimgなURLを確認し、画像ならチャンネルへ添付する
     async def save_twimg_file(self, targetMessage: discord.Message, text: str=''):
