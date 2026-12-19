@@ -16,11 +16,17 @@ LOG = getLogger('assistantbot')
 # コグとして用いるクラスを定義。
 class OnMessageCog(commands.Cog, name="メッセージイベント用"):
     FILEPATH = 'modules/files/temp'
-    TWITTER_URL = 'https://twitter.com/'
+    TWITTER_URL = 'https://x.com/'
     TWITTER_OR_X_URL = 'https://(?:(?:twitter)|x)\.com/'
     TWITTER_STATUS_URL = TWITTER_OR_X_URL + '.+?/status/(\d+)'
-    TWITTER_EXPAND_URL = 'https://cdn.syndication.twimg.com/tweet-result?token=x&id='
+    # syndicationが403になるためFxTwitter APIへ変更(v2を優先しつつ互換パスもフォールバック)
+    FXTWITTER_API_URLS = (
+        'https://api.fxtwitter.com/2/status/{}',
+        'https://api.fxtwitter.com/i/status/{}',
+    )
+    TWIMG_URL = '(https://pbs.twimg.com/media/.+)'
     JST = timezone(timedelta(hours=9), 'JST')
+    MAX_EMBEDS_PER_MESSAGE = 10
 
     # OnMessageCogクラスのコンストラクタ。Botを受取り、インスタンス変数として保持。
     def __init__(self, bot):
@@ -93,7 +99,8 @@ class OnMessageCog(commands.Cog, name="メッセージイベント用"):
                 'file upload',
                 files=files,
                 embeds=embeds,
-                mention_author=False)
+                mention_author=False,
+                silent=True)
         else:
             return
 
@@ -107,11 +114,10 @@ class OnMessageCog(commands.Cog, name="メッセージイベント用"):
 
         # Twitter展開機能(デフォルト:TRUE)
         if settings.USE_TWITTER_EXPANDED:
-            # Twitter展開(対象あり、かつ、embedsがない(Discordによる展開がない))
-            reSearch = re.compile(self.TWITTER_STATUS_URL).search(message.clean_content)
-            if reSearch is not None and len(reSearch.groups()) > 0 and len(message.embeds) == 0:
-                if type(reSearch.group(1)) is str:
-                    await self.twitter_url_expand(message, reSearch.group(1))
+            # Twitter展開(対象あり)
+            twitter_url = self.extract_twitter_url(message)
+            if type(twitter_url) is str and len(twitter_url) > 10:
+                await self.twitter_url_expand(message, twitter_url)
 
         if self.scrapboxSidAndPnames.SCRAPBOX_URL_PATTERN in message.clean_content and self.scrapboxSidAndPnames.setup(message.guild):
             await self.scrapbox_url_expand(message)
@@ -123,91 +129,309 @@ class OnMessageCog(commands.Cog, name="メッセージイベント用"):
         if (self.scrapboxSidAndPnames.check(targetMessage)):
             embed = await self.scrapboxSidAndPnames.expand(targetMessage)
             if embed is not None:
-                await targetMessage.reply(embed=embed)
+                await targetMessage.reply(embed=embed, mention_author=False, silent=True)
         else:
             return
 
-    # TwitterのURLを展開
-    async def twitter_url_expand(self, targetMessage: discord.Message, twitter_status_id: str):
-        url = self.TWITTER_EXPAND_URL + twitter_status_id
-        async with aiohttp.ClientSession() as session:
-            async with session.get(url) as r:
+    # TwitterのURLを取り出す
+    def extract_twitter_url(self, targetMessage: discord.Message):
+        reSearch = re.compile(self.TWITTER_STATUS_URL).search(targetMessage.clean_content)
+        if reSearch is not None and len(reSearch.groups()) > 0:
+            if type(reSearch.group(1)) is str:
+                return reSearch.group(1)
+
+    # FxTwitterからツイートJSONを取得する(取れなければNone)
+    async def _fetch_fxtwitter(self, session: aiohttp.ClientSession, twitter_status_id: str):
+        headers = {'User-Agent': 'assistantbot/1.0'}
+        for template in self.FXTWITTER_API_URLS:
+            url = template.format(twitter_status_id)
+            async with session.get(url, headers=headers) as r:
                 LOG.debug(url)
                 LOG.debug(r.status)
                 if r.status == 200:
-                    data = await r.json()
-                    LOG.info(await r.text())
+                    payload = await r.json()
+                    LOG.info(payload)
+                    tweet = payload.get('tweet') or payload.get('status')
+                    if isinstance(tweet, dict):
+                        return tweet
+                elif r.status == 404:
+                    return None
+        return None
 
-                    # 画像の保存
-                    files = []
-                    embeds = []
-                    image_paths = []
-                    thumbnail_url = None
-                    if data.get('mediaDetails') is not None:
-                        for media in data.get('mediaDetails'):
-                            if media.get('media_url_https') is not None:
-                                thumbnail_url = media.get('media_url_https')
-                                current_path = os.path.dirname(os.path.abspath(__file__))
-                                saved_path = ''.join([current_path, os.sep, self.FILEPATH.replace('/', os.sep)])
-                                path = await self.savefile.download_file_to_dir(thumbnail_url, saved_path)
-                                if path is not None:
-                                    full_path = saved_path + os.sep + path
-                                    files.append(discord.File(full_path, filename=path))
-                                    image_paths.append(path)
+    # FxTwitterのmedia欄からDL対象と動画URLをまとめる
+    def _extract_media_items(self, tweet: dict):
+        media_obj = tweet.get('media') or {}
+        items = media_obj.get('all') or media_obj.get('photos') or []
+        dl_targets = []
+        video_url = None
 
-                    screen_name = data.get('user').get('screen_name')
-                    title_text = f'''{data.get('user').get('name')}(id:{data.get('user').get('id_str')}) by Twitter'''
-                    description_text = data.get('text')
-                    target_url = f'''{self.TWITTER_URL}{screen_name}/status/{twitter_status_id}'''
-                    twitter_profile_url = self.TWITTER_URL + screen_name
+        for media in items:
+            if not isinstance(media, dict):
+                continue
+            m_type = media.get('type')
+            m_url = media.get('url')
+            if m_type in ('video', 'gif') and not video_url:
+                # 動画/GIFはurl優先、なければvariantsからmp4を拾う
+                video_url = m_url
+                if not video_url:
+                    variants = (media.get('video_info') or {}).get('variants') or []
+                    mp4s = [v for v in variants if isinstance(v, dict) and v.get('content_type') == 'video/mp4' and v.get('url')]
+                    if mp4s:
+                        mp4s.sort(key=lambda v: v.get('bitrate', 0), reverse=True)
+                        video_url = mp4s[0].get('url')
+                dl_url = media.get('thumbnail_url') or m_url
+            else:
+                dl_url = m_url
 
-                    # debug
-                    list = [screen_name,title_text,description_text,target_url,twitter_profile_url]
-                    for item in list:
-                        LOG.info(item)
+            if dl_url:
+                dl_targets.append(dl_url)
 
-                    embed = discord.Embed(
-                        title=title_text
-                        , color=0x1da1f2
-                        , description=description_text
-                        , url=target_url
-                        )
-                    embed.set_author(
-                        name=screen_name
-                        , url=twitter_profile_url
-                        , icon_url=data.get('user').get('profile_image_url_https')
-                        )
-                    if thumbnail_url is not None:
-                        embed.set_thumbnail(url=thumbnail_url)
-                        embed.set_image(url=f'''attachment://{image_paths[0]}''')
-                    embed.add_field(name='投稿日付',value=self.iso8601_to_jst_text(data.get('created_at')))
-                    embed.add_field(name='お気に入り数',value=data.get('favorite_count'))
-                    embed.set_footer(
-                        text='From Twitter'
-                        , icon_url='https://i.imgur.com/NRad4mF.png')
+        return dl_targets, video_url
 
-                    for image_path in image_paths:
-                        embed_data = discord.Embed(url=target_url)
-                        embed_data.set_image(url=f'''attachment://{image_path}''')
-                        embeds.append(embed_data)
-                    else:
-                        if len(embeds) > 0:
-                            embeds[0] = embed
-                        else:
-                            embeds.append(embed)
+    # 画像とEmbedを10件単位で分割して返信送信する(1通目は本文あり、2通目以降は直前返信へ画像付与)
+    async def _reply_chunked_media(
+        self,
+        reply_target: discord.Message,
+        first_body_text: str,
+        cont_body_text: str,
+        main_embed: discord.Embed,
+        target_url: str,
+        media_entries: list[tuple[str, str]],
+        chunk_size: int = MAX_EMBEDS_PER_MESSAGE,
+    ) -> discord.Message | None:
+        if not media_entries:
+            return await reply_target.reply(
+                first_body_text,
+                embeds=[main_embed],
+                mention_author=False,
+                silent=True,
+            )
 
-                    # 画像あり
-                    if len(files) > 0:
-                        await targetMessage.reply(
-                            'Twitter Expanded',
-                            files=files,
-                            embeds=embeds,
-                            mention_author=False)
-                    else:
-                        await targetMessage.reply(
-                            'Twitter Expanded',
-                            embeds=embeds,
-                            mention_author=False)
+        last_reply: discord.Message | None = None
+        total_chunks = (len(media_entries) + chunk_size - 1) // chunk_size
+
+        for idx in range(total_chunks):
+            chunk = media_entries[idx * chunk_size:(idx + 1) * chunk_size]
+            chunk_files = [discord.File(full_path, filename=filename) for full_path, filename in chunk]
+
+            if idx == 0:
+                chunk_embeds = [main_embed]
+                for _, filename in chunk[1:]:
+                    embed_data = discord.Embed(url=target_url)
+                    embed_data.set_image(url=f'attachment://{filename}')
+                    chunk_embeds.append(embed_data)
+                last_reply = await reply_target.reply(
+                    first_body_text,
+                    files=chunk_files,
+                    embeds=chunk_embeds,
+                    mention_author=False,
+                    silent=True,
+                )
+            else:
+                chunk_embeds = []
+                for _, filename in chunk:
+                    embed_data = discord.Embed(url=target_url)
+                    embed_data.set_image(url=f'attachment://{filename}')
+                    chunk_embeds.append(embed_data)
+                parent = last_reply if last_reply is not None else reply_target
+                last_reply = await parent.reply(
+                    f'{cont_body_text} ({idx + 1}/{total_chunks})',
+                    files=chunk_files,
+                    embeds=chunk_embeds,
+                    mention_author=False,
+                    silent=True,
+                )
+
+        return last_reply
+
+    # TwitterのURLを展開(FxTwitter版)
+    async def twitter_url_expand(self, targetMessage: discord.Message, twitter_status_id: str):
+        async with aiohttp.ClientSession() as session:
+            tweet = await self._fetch_fxtwitter(session, twitter_status_id)
+            if tweet is None:
+                # 墓場行き(削除/非公開/404)は画像だけ助ける
+                LOG.info('This URL is TweetTombstone or not found.')
+                await self.save_twimg_file(targetMessage, 'TweetTombstone')
+                return
+
+            # 画像の保存
+            media_entries: list[tuple[str, str]] = []
+            thumbnail_url = None
+
+            text = tweet.get('text') or ''
+            dl_targets, video_url = self._extract_media_items(tweet)
+            current_path = os.path.dirname(os.path.abspath(__file__))
+            saved_path = ''.join([current_path, os.sep, self.FILEPATH.replace('/', os.sep)])
+
+            for dl_url in dl_targets:
+                thumbnail_url = dl_url
+                path = await self.savefile.download_file_to_dir(dl_url, saved_path)
+                if path is not None:
+                    full_path = saved_path + os.sep + path
+                    media_entries.append((full_path, path))
+
+            author = tweet.get('author') or {}
+            screen_name = author.get('screen_name') or 'i'
+            author_name = author.get('name') or screen_name
+            author_id = author.get('id') or ''
+            title_text = f'''{author_name}(id:{author_id}) by Twitter'''
+
+            # 末尾に残る自前ステータスURLは軽く削る(引用ありなら追記)
+            text = re.sub(rf'https?://(?:x|twitter)\.com/\S+/status/{re.escape(twitter_status_id)}(?:\?\S*)?', '', text).strip()
+            if tweet.get('quote'):
+                text += '(引用リツイートあり)'
+            description_text = text
+            target_url = f'''{self.TWITTER_URL}{screen_name}/status/{twitter_status_id}'''
+            twitter_profile_url = self.TWITTER_URL + screen_name
+
+            # debug
+            debug_list = [screen_name, title_text, description_text, target_url, twitter_profile_url]
+            for item in debug_list:
+                LOG.info(item)
+
+            embed = discord.Embed(
+                title=title_text
+                , color=0x1da1f2
+                , description=description_text
+                , url=target_url
+                )
+            embed.set_author(
+                name=screen_name
+                , url=twitter_profile_url
+                , icon_url=author.get('avatar_url')
+                )
+            if thumbnail_url is not None and len(media_entries) > 0:
+                embed.set_thumbnail(url=thumbnail_url)
+                embed.set_image(url=f'''attachment://{media_entries[0][1]}''')
+            created_at = tweet.get('created_at')
+            if created_at:
+                try:
+                    created_text = self.iso8601_to_jst_text(created_at)
+                except Exception:
+                    created_text = str(created_at)
+                embed.add_field(name='投稿日付', value=created_text)
+            embed.add_field(name='お気に入り数', value=tweet.get('likes', 0))
+            embed.set_footer(
+                text='From Twitter'
+                , icon_url='https://i.imgur.com/NRad4mF.png')
+
+            # 10件単位で分割送信(文章は最初の1通目のみ、2通目以降は直前返信へ画像付与)
+            twi = await self._reply_chunked_media(
+                reply_target=targetMessage,
+                first_body_text='Twitter Expanded',
+                cont_body_text='Twitter Expanded (続き)',
+                main_embed=embed,
+                target_url=target_url,
+                media_entries=media_entries,
+            )
+
+            # 動画あり(別途返信)
+            if video_url:
+                await targetMessage.reply(
+                    video_url,
+                    mention_author=False,
+                    silent=True)
+
+            # 対応後、引用側の処理(やる気が出ないので適当)
+            quote = tweet.get('quote')
+            if twi and isinstance(quote, dict):
+                # 画像の保存
+                q_media_entries: list[tuple[str, str]] = []
+                thumbnail_url = None
+
+                q_targets, _ = self._extract_media_items(quote)
+                for dl_url in q_targets:
+                    thumbnail_url = dl_url
+                    path = await self.savefile.download_file_to_dir(dl_url, saved_path)
+                    if path is not None:
+                        full_path = saved_path + os.sep + path
+                        q_media_entries.append((full_path, path))
+
+                q_author = quote.get('author') or {}
+                q_screen_name = q_author.get('screen_name') or 'i'
+                q_name = q_author.get('name') or q_screen_name
+                q_id = q_author.get('id') or ''
+                q_status_id = quote.get('id') or ''
+                title_text = f'''{q_name}(id:{q_id}) by Twitter(Quoted)'''
+                text = str(quote.get('text') or '')
+                description_text = text
+                target_url = f'''{self.TWITTER_URL}{q_screen_name}/status/{q_status_id}'''
+                twitter_profile_url = self.TWITTER_URL + q_screen_name
+                embed = discord.Embed(
+                    title=title_text
+                    , color=0x1da1f2
+                    , description=description_text
+                    , url=target_url
+                    )
+                embed.set_author(
+                    name=q_screen_name
+                    , url=twitter_profile_url
+                    , icon_url=q_author.get('avatar_url')
+                    )
+                if thumbnail_url is not None and len(q_media_entries) > 0:
+                    embed.set_thumbnail(url=thumbnail_url)
+                    embed.set_image(url=f'''attachment://{q_media_entries[0][1]}''')
+                q_created = quote.get('created_at')
+                if q_created:
+                    try:
+                        q_created_text = self.iso8601_to_jst_text(q_created)
+                    except Exception:
+                        q_created_text = str(q_created)
+                    embed.add_field(name='投稿日付', value=q_created_text)
+                embed.add_field(name='お気に入り数', value=quote.get('likes', 0))
+                embed.add_field(name='リツイート数', value=quote.get('retweets', 0))
+                embed.set_footer(
+                    text='From Twitter'
+                    , icon_url='https://i.imgur.com/NRad4mF.png')
+
+                await self._reply_chunked_media(
+                    reply_target=twi,
+                    first_body_text='Twitter Expanded2',
+                    cont_body_text='Twitter Expanded2 (続き)',
+                    main_embed=embed,
+                    target_url=target_url,
+                    media_entries=q_media_entries,
+                )
+
+    # twimgなURLを確認し、画像ならチャンネルへ添付する
+    async def save_twimg_file(self, targetMessage: discord.Message, text: str=''):
+        files = []
+        img_url = ''
+
+        twimg_list = re.compile(self.TWIMG_URL).findall(targetMessage.clean_content)
+        if len(twimg_list) == 0:
+            return
+
+        LOG.info(twimg_list)
+        before_img_url = ''
+        for img_url in twimg_list:
+            current_path = os.path.dirname(os.path.abspath(__file__))
+            saved_path = ''.join([current_path, os.sep, self.FILEPATH.replace('/', os.sep)])
+
+            img_url = img_url.replace(':large','').replace('>','')
+            LOG.debug(img_url)
+            LOG.debug('filepath:' + saved_path)
+            if img_url is not None and before_img_url != img_url:
+                before_img_url = img_url.replace(':large','')
+                path = await self.savefile.download_file_to_dir(img_url, saved_path)
+                if path is not None:
+                    full_path = saved_path + os.sep + path
+                    files.append(discord.File(full_path, filename=path, spoiler=True))
+                    LOG.info('save file: ' + full_path)
+            else:
+                LOG.info('url is empty.')
+                continue
+
+        # チャンネルにファイルを添付する
+        if (len(files) > 0):
+            message = text + ': file upload' if text is not None else 'file upload'
+            await targetMessage.reply(
+                message,
+                files=files,
+                mention_author=False,
+                silent=True)
+        else:
+            return
 
     def iso8601_to_jst_text(self, iso8601:str):
         dt_utc = datetime.datetime.fromisoformat(iso8601.replace('Z', '+00:00')) # python3.11から不要だが...

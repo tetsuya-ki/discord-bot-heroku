@@ -244,6 +244,7 @@ Discord用のBot。discord.pyのBot Commands Frameworkを使用して実装。�
 ![image(help)](https://github.com/tetsuya-ki/images/blob/main/discord-bot-heroku/on_message_edit-save_image.png?raw=true)  
 
   - メッセージ投稿時に発動する、TwitterのURL展開機能([環境変数の説明](#環境変数の説明)USE_TWITTER_EXPANDEDが未指定またはTRUEのとき実行)([v1.0.1](https://github.com/tetsuya-ki/discord-bot-heroku/releases/tag/v1.0.1)にて追加)
+    - [v1.0.2](https://github.com/tetsuya-ki/discord-bot-heroku/releases/tag/v1.0.2)でfxtwitterを使う形に変更
     - 実行したくない場合、`USE_TWITTER_EXPANDED=FALSE`とすること
     - 表示例1(画像あり)  
 ![image(twitter_expander1)](https://github.com/tetsuya-ki/images/blob/main/discord-bot-heroku_v2/on_message-twitter_url_expander.png?raw=true)
