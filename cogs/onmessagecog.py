@@ -393,43 +393,57 @@ class OnMessageCog(commands.Cog, name="メッセージイベント用"):
                     media_entries=q_media_entries,
                 )
 
-    # twimgなURLを確認し、画像ならチャンネルへ添付する
+    # twimgなURLを確認し、画像ならチャンネルへ添付する(10件ずつ分割して返信)
     async def save_twimg_file(self, targetMessage: discord.Message, text: str=''):
         files = []
-        img_url = ''
 
         twimg_list = re.compile(self.TWIMG_URL).findall(targetMessage.clean_content)
         if len(twimg_list) == 0:
             return
 
         LOG.info(twimg_list)
-        before_img_url = ''
-        for img_url in twimg_list:
+        seen_urls = set()
+        for raw_url in twimg_list:
             current_path = os.path.dirname(os.path.abspath(__file__))
             saved_path = ''.join([current_path, os.sep, self.FILEPATH.replace('/', os.sep)])
 
-            img_url = img_url.replace(':large','').replace('>','')
+            img_url = raw_url.replace(':large','').replace('>','')
             LOG.debug(img_url)
             LOG.debug('filepath:' + saved_path)
-            if img_url is not None and before_img_url != img_url:
-                before_img_url = img_url.replace(':large','')
+            if img_url and img_url not in seen_urls:
+                seen_urls.add(img_url)
                 path = await self.savefile.download_file_to_dir(img_url, saved_path)
                 if path is not None:
                     full_path = saved_path + os.sep + path
                     files.append(discord.File(full_path, filename=path, spoiler=True))
                     LOG.info('save file: ' + full_path)
             else:
-                LOG.info('url is empty.')
+                LOG.info('url is empty or duplicate.')
                 continue
 
-        # チャンネルにファイルを添付する
-        if (len(files) > 0):
-            message = text + ': file upload' if text is not None else 'file upload'
-            await targetMessage.reply(
-                message,
-                files=files,
-                mention_author=False,
-                silent=True)
+        # チャンネルにファイルを添付する(1通目は本文あり、2通目以降は直前の返信へ続きを付与)
+        if len(files) > 0:
+            base_message = text + ': file upload' if text is not None else 'file upload'
+            chunk_size = self.MAX_EMBEDS_PER_MESSAGE
+            total_chunks = (len(files) + chunk_size - 1) // chunk_size
+            last_reply = None
+
+            for idx in range(total_chunks):
+                chunk_files = files[idx * chunk_size:(idx + 1) * chunk_size]
+                if idx == 0:
+                    first_text = base_message if total_chunks == 1 else f'{base_message} (1/{total_chunks})'
+                    last_reply = await targetMessage.reply(
+                        first_text,
+                        files=chunk_files,
+                        mention_author=False,
+                        silent=True)
+                else:
+                    parent = last_reply if last_reply is not None else targetMessage
+                    last_reply = await parent.reply(
+                        f'{base_message} ({idx + 1}/{total_chunks})',
+                        files=chunk_files,
+                        mention_author=False,
+                        silent=True)
         else:
             return
 
